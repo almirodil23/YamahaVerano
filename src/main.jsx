@@ -47,6 +47,109 @@ const gameMeta = {
   rhythm: { title: "Detective del ritmo", eyebrow: "OÍDO Y RITMO", icon: Ear, color: "mint" },
   chords: { title: "Constructor de acordes", eyebrow: "ARMONÍA", icon: Piano, color: "blue" },
 };
+
+const DEFAULT_CONFIG = {
+  notes: true,
+  rhythm: true,
+  chords: true,
+  noteLevel: "Intermedio",
+  rhythmLevel: "Inicial",
+  chordLevel: "Intermedio",
+  noteRegister: "C4-C5",
+  rhythmLength: 4,
+  sessionMinutes: 10,
+  questions: 10,
+};
+
+const SESSION_VERSION = 1;
+
+function normalizeSessionConfig(value = {}) {
+  const allowedLevels = ["Inicial", "Intermedio", "Avanzado"];
+  const allowedRegisters = ["C4-C5", "G3-G5", "C3-C5", "C2-C6", "A0-C8"];
+  const allowedRhythmLengths = [3, 4, 5, 6, 8];
+
+  const next = { ...DEFAULT_CONFIG, ...value };
+  next.notes = Boolean(next.notes);
+  next.rhythm = Boolean(next.rhythm);
+  next.chords = Boolean(next.chords);
+  next.noteLevel = allowedLevels.includes(next.noteLevel) ? next.noteLevel : DEFAULT_CONFIG.noteLevel;
+  next.rhythmLevel = allowedLevels.includes(next.rhythmLevel) ? next.rhythmLevel : DEFAULT_CONFIG.rhythmLevel;
+  next.chordLevel = allowedLevels.includes(next.chordLevel) ? next.chordLevel : DEFAULT_CONFIG.chordLevel;
+  next.noteRegister = allowedRegisters.includes(next.noteRegister) ? next.noteRegister : DEFAULT_CONFIG.noteRegister;
+  next.rhythmLength = allowedRhythmLengths.includes(Number(next.rhythmLength)) ? Number(next.rhythmLength) : DEFAULT_CONFIG.rhythmLength;
+  next.sessionMinutes = Math.max(3, Math.min(60, Number(next.sessionMinutes) || DEFAULT_CONFIG.sessionMinutes));
+  next.questions = Math.max(5, Math.min(30, Number(next.questions) || DEFAULT_CONFIG.questions));
+
+  if (!next.notes && !next.rhythm && !next.chords) next.notes = true;
+  return next;
+}
+
+function makeSessionToken() {
+  const bytes = new Uint8Array(6);
+  crypto.getRandomValues(bytes);
+  return Array.from(bytes, byte => byte.toString(36).padStart(2, "0")).join("").slice(0, 10).toUpperCase();
+}
+
+function safeStudentName(value) {
+  return String(value || "Alumno").trim().slice(0, 40) || "Alumno";
+}
+
+function encodeSessionPayload(payload) {
+  const json = JSON.stringify(payload);
+  return btoa(unescape(encodeURIComponent(json)))
+    .replace(/\+/g, "-")
+    .replace(/\//g, "_")
+    .replace(/=+$/g, "");
+}
+
+function decodeSessionPayload(value) {
+  try {
+    const normalized = String(value || "").replace(/-/g, "+").replace(/_/g, "/");
+    const padded = normalized.padEnd(Math.ceil(normalized.length / 4) * 4, "=");
+    return JSON.parse(decodeURIComponent(escape(atob(padded))));
+  } catch {
+    return null;
+  }
+}
+
+function getSessionFromUrl() {
+  const params = new URLSearchParams(window.location.search);
+  const encoded = params.get("s");
+  if (!encoded) return null;
+
+  const payload = decodeSessionPayload(encoded);
+  if (!payload || payload.v !== SESSION_VERSION || !payload.token) return null;
+
+  return {
+    token: String(payload.token),
+    student: safeStudentName(payload.student),
+    createdAt: payload.createdAt,
+    config: normalizeSessionConfig(payload.config),
+  };
+}
+
+function createSessionLink({ student, config }) {
+  const payload = {
+    v: SESSION_VERSION,
+    token: makeSessionToken(),
+    student: safeStudentName(student),
+    createdAt: new Date().toISOString(),
+    config: normalizeSessionConfig(config),
+  };
+
+  const url = new URL(window.location.href);
+  url.pathname = "/";
+  url.search = `?s=${encodeSessionPayload(payload)}`;
+  url.hash = "";
+
+  return {
+    token: payload.token,
+    student: payload.student,
+    url: url.toString(),
+    shortLabel: `${url.host}/?s=${encodeSessionPayload(payload).slice(0, 18)}...`,
+  };
+}
+
 const dailyListenings = [
   { composer: "Serguéi Rachmaninov", work: "Concierto para piano n.º 2", detail: "Una obra inmensa, romántica y llena de melodías que parecen respirar.", query: "Rachmaninoff Piano Concerto No 2 full performance" },
   { composer: "Frédéric Chopin", work: "Nocturno op. 9 n.º 2", detail: "Escucha cómo la melodía canta y se adorna sobre un acompañamiento tranquilo.", query: "Chopin Nocturne Op 9 No 2 performance" },
@@ -88,22 +191,22 @@ const dailyListenings = [
 ];
 
 function App() {
+  const initialSession = useMemo(() => getSessionFromUrl(), []);
   const [view, setView] = useState("home");
   const [teacherOpen, setTeacherOpen] = useState(false);
   const [sessionReady, setSessionReady] = useState(false);
   const [copied, setCopied] = useState(false);
-  const [student, setStudent] = useState("Lucía");
-  const [config, setConfig] = useState({
-    notes: true, rhythm: true, chords: true,
-    noteLevel: "Intermedio", rhythmLevel: "Inicial", chordLevel: "Intermedio",
-    noteRegister: "C4-C5",
-    rhythmLength: 4,
-    sessionMinutes: 10,
-    questions: 10,
-  });
+  const [student, setStudent] = useState(initialSession?.student || "Alumno/a");
+  const [sessionToken] = useState(initialSession?.token || null);
+  const [config, setConfig] = useState(() => normalizeSessionConfig(initialSession?.config));
   const listening = dailyListenings[Math.floor(Date.now() / 86400000) % dailyListenings.length];
+  const activeGames = Object.keys(gameMeta).filter(key => config[key]);
 
-  const startGame = (game) => { setView(game); window.scrollTo(0, 0); };
+  const startGame = (game) => {
+    if (!config[game]) return;
+    setView(game);
+    window.scrollTo(0, 0);
+  };
   if (view !== "home") {
     return <GameShell game={view} onBack={() => setView("home")} config={config} />;
   }
@@ -121,17 +224,17 @@ function App() {
         </nav>
         <div className="top-actions">
           <button className="teacher-link" onClick={() => setTeacherOpen(true)}><GraduationCap size={17} /> Zona docente</button>
-          <span className="avatar">L</span>
-          <span className="student-name">Lucía <ChevronDown size={15} /></span>
+          <span className="avatar">{student.slice(0, 1).toUpperCase()}</span>
+          <span className="student-name">{student} <ChevronDown size={15} /></span>
         </div>
       </header>
 
       <main>
         <section className="hero">
           <div className="hero-copy">
-            <div className="eyebrow-pill"><Sparkles size={14} /> SESIÓN DE HOY</div>
-            <h1>¡Hola, Lucía! <span>👋</span></h1>
-            <p>Tu oído está listo. Hoy tienes tres retos preparados por tu profe.</p>
+            <div className="eyebrow-pill"><Sparkles size={14} /> {sessionToken ? `SESIÓN ${sessionToken}` : "SESIÓN DE HOY"}</div>
+            <h1>¡Hola, {student}! <span>👋</span></h1>
+            <p>Tu oído está listo. Hoy tienes {activeGames.length} {activeGames.length === 1 ? "reto preparado" : "retos preparados"} por tu profe.</p>
           </div>
           <div className="streak">
             <span className="streak-icon">🔥</span>
@@ -149,30 +252,36 @@ function App() {
               <h2>Tu práctica de hoy</h2>
             </div>
             <div className="session-progress">
-              <div className="progress-label"><span>Progreso de la sesión</span><b>0 de 3</b></div>
+              <div className="progress-label"><span>Progreso de la sesión</span><b>0 de {activeGames.length}</b></div>
               <div className="progress-track"><span style={{ width: "5%" }} /></div>
             </div>
           </div>
 
           <div className="game-grid">
-            <GameCard
-              game="notes" number="01" title="Cazador de notas"
-              description="Adivina la nota del pentagrama usando piano, notación anglosajona o notación española."
-              tags={[config.noteLevel === "Inicial" ? "Clave de sol" : "Claves de sol y fa", config.noteLevel === "Avanzado" ? "Sol1–La7" : "Registro progresivo"]} level={config.noteLevel}
-              onPlay={() => startGame("notes")}
-            />
-            <GameCard
-              game="rhythm" number="02" title="Detective del ritmo"
-              description="Escucha el patrón y ordena las células rítmicas como en un rhythm trainer."
-              tags={["Compás 4/4", config.rhythmLevel === "Avanzado" ? "Tresillos y síncopas" : config.rhythmLevel === "Intermedio" ? "Puntillos y semicorcheas" : "Negras y corcheas"]} level={config.rhythmLevel}
-              onPlay={() => startGame("rhythm")}
-            />
-            <GameCard
-              game="chords" number="03" title="Constructor de acordes"
-              description="Construye en el teclado el acorde mostrado en cifrado americano estándar."
-              tags={[config.chordLevel === "Avanzado" ? "Séptimas y extensiones" : config.chordLevel === "Intermedio" ? "Suspendidos y alterados" : "Tríadas", "Teclado de 2 octavas"]} level={config.chordLevel}
-              onPlay={() => startGame("chords")}
-            />
+            {config.notes && (
+              <GameCard
+                game="notes" number="01" title="Cazador de notas"
+                description="Adivina la nota del pentagrama usando piano, notación anglosajona o notación española."
+                tags={[config.noteLevel === "Inicial" ? "Clave de sol" : "Claves de sol y fa", noteRegisterRanges[config.noteRegister]?.label || "Registro personalizado"]} level={config.noteLevel}
+                onPlay={() => startGame("notes")}
+              />
+            )}
+            {config.rhythm && (
+              <GameCard
+                game="rhythm" number="02" title="Detective del ritmo"
+                description="Escucha el patrón y ordena las células rítmicas como en un rhythm trainer."
+                tags={[`${config.rhythmLength} tarjetas`, config.rhythmLevel === "Avanzado" ? "Tresillos y síncopas" : config.rhythmLevel === "Intermedio" ? "Puntillos y semicorcheas" : "Negras y corcheas"]} level={config.rhythmLevel}
+                onPlay={() => startGame("rhythm")}
+              />
+            )}
+            {config.chords && (
+              <GameCard
+                game="chords" number="03" title="Constructor de acordes"
+                description="Construye en el teclado el acorde mostrado en cifrado americano estándar."
+                tags={[config.chordLevel === "Avanzado" ? "Séptimas y extensiones" : config.chordLevel === "Intermedio" ? "Suspendidos y alterados" : "Tríadas", "Teclado de 2 octavas"]} level={config.chordLevel}
+                onPlay={() => startGame("chords")}
+              />
+            )}
           </div>
 
           <article className="listening-card">
@@ -922,11 +1031,18 @@ function Feedback({result,onNext,onRetry,text}) {
 }
 
 function TeacherPanel({config,setConfig,student,setStudent,ready,setReady,copied,setCopied,onClose}) {
+  const [generatedSession, setGeneratedSession] = useState(null);
   const toggle = key => setConfig(c=>({...c,[key]:!c[key]}));
   const copy = () => {
-    navigator.clipboard?.writeText("https://yamahaverano.es/s/lucia-7K2M");
+    if (!generatedSession?.url) return;
+    navigator.clipboard?.writeText(generatedSession.url);
     setCopied(true); setTimeout(()=>setCopied(false),1800);
   };
+  const create = () => {
+    setGeneratedSession(createSessionLink({ student, config }));
+    setReady(true);
+  };
+
   return <div className="modal-backdrop" onMouseDown={e=>e.target===e.currentTarget&&onClose()}>
     <aside className="teacher-panel">
       <div className="panel-head">
@@ -982,15 +1098,16 @@ function TeacherPanel({config,setConfig,student,setStudent,ready,setReady,copied
           </div>
           <div className="privacy-note"><LockKeyhole size={17}/><p><b>Enlace privado</b><br/>Solo quien reciba el enlace podrá acceder a esta sesión.</p></div>
         </div>
-        <div className="panel-footer"><button className="cancel" onClick={onClose}>Cancelar</button><button className="create" onClick={()=>setReady(true)}>Crear sesión <ArrowRight size={18}/></button></div>
+        <div className="panel-footer"><button className="cancel" onClick={onClose}>Cancelar</button><button className="create" onClick={create}>Crear sesión <ArrowRight size={18}/></button></div>
       </> : <div className="ready-state">
         <div className="success-orbit"><Check size={30}/></div>
         <span className="overline">SESIÓN CREADA</span>
         <h2>¡Todo listo para {student}!</h2>
-        <p>Comparte este enlace. La sesión se abrirá con los retos y niveles que acabas de configurar.</p>
-        <div className="share-link"><Link2 size={18}/><span>yamahaverano.es/s/lucia-7K2M</span><button onClick={copy}>{copied?<Check size={17}/>:<Copy size={17}/>} {copied?"Copiado":"Copiar"}</button></div>
+        <p>Comparte este enlace. La sesión se abrirá con los retos, niveles y cronómetro que acabas de configurar.</p>
+        <div className="share-link"><Link2 size={18}/><span>{generatedSession?.shortLabel || "Enlace no generado"}</span><button onClick={copy}>{copied?<Check size={17}/>:<Copy size={17}/>} {copied?"Copiado":"Copiar"}</button></div>
         <div className="session-summary">
           <b>Resumen de la sesión</b>
+          <span>Token: {generatedSession?.token}</span>
           <span>{Object.keys(gameMeta).filter(k=>config[k]).length} retos</span>
           <span>{config.questions} preguntas por reto</span>
           <span>{config.sessionMinutes} minutos de cronómetro</span>
